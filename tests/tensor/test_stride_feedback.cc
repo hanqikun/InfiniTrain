@@ -528,6 +528,122 @@ TEST_P(StrideCoreOpTest, NarrowBackwardWritesSelectedRegionOnly) {
                                 5.0f, 6.0f, 7.0f, 8.0f}));
 }
 
+// ---------------------------------------------------------------------------
+// 跨步广播 Elementwise（RoPE rotate_half 的典型布局）：
+// a 为最后一维 step=2 的切片，b 为 [1, 3, 1] 跨步视图；保留原 BroadcastMeta
+// 内核结构，只去掉输入物化，前向/反向都不再拷贝。
+// ---------------------------------------------------------------------------
+TEST_P(StrideCoreOpTest, ElementwiseBroadcastStridedForwardMatchesContiguous) {
+  auto device = GetDevice();
+  auto a_base = MakeArange({2, 3, 8}, device);
+  auto a = a_base->Slice(2, 0, 8, 2);  // [2, 3, 4], strides [24, 8, 2]
+  auto b_base = MakeArange({1, 3, 2}, device);
+  auto b = b_base->Slice(2, 0, 1, 1);  // [1, 3, 1]
+  ASSERT_FALSE(a->IsContiguous());
+  ASSERT_FALSE(b->IsContiguous());
+
+  auto got = a->Mul(b);
+  auto expected = a->Contiguous()->Mul(b->Contiguous());
+  ASSERT_EQ(got->Dims(), expected->Dims());
+  EXPECT_EQ(Flatten(got), Flatten(expected));
+}
+
+TEST_P(StrideCoreOpTest, ElementwiseBroadcastStridedForwardUsesNativePath) {
+  SKIP_CPU();
+  auto device = GetDevice();
+  auto &feedback = feedback::StrideFeedback::Instance();
+  const bool old_enabled = feedback.enabled();
+  feedback.SetEnabled(true);
+  feedback.Reset();
+
+  auto a_base = MakeArange({2, 3, 8}, device);
+  auto a = a_base->Slice(2, 0, 8, 2);  // [2, 3, 4], strides [24, 8, 2]
+  auto b_base = MakeArange({1, 3, 2}, device);
+  auto b = b_base->Slice(2, 0, 1, 1);  // [1, 3, 1]
+  auto got = a->Mul(b);
+  static_cast<void>(got);
+
+  bool found = false;
+  for (const auto &record : feedback.Snapshot()) {
+    if (record.op == "ElementwiseBinaryForward") {
+      found = true;
+      EXPECT_GT(record.native, 0u) << feedback.Report();
+      EXPECT_EQ(record.fallback, 0u) << feedback.Report();
+      EXPECT_EQ(record.violation, 0u) << feedback.Report();
+    }
+  }
+  EXPECT_TRUE(found) << feedback.Report();
+
+  feedback.Reset();
+  feedback.SetEnabled(old_enabled);
+}
+
+TEST_P(StrideCoreOpTest, ElementwiseBroadcastStridedBackwardMatchesContiguous) {
+  auto device = GetDevice();
+  auto a_base = MakeArange({2, 3, 8}, device);
+  auto a = a_base->Slice(2, 0, 8, 2)->RequiresGrad();  // [2, 3, 4]
+  auto b_base = MakeArange({1, 3, 2}, device);
+  auto b = b_base->Slice(2, 0, 1, 1)->RequiresGrad();  // [1, 3, 1]
+
+  auto output = a->Mul(b);
+  auto grad = MakeArange({2, 3, 4}, device)->Add(1.0f);
+  output->Backward(grad);
+  ASSERT_NE(a->grad(), nullptr);
+  ASSERT_NE(b->grad(), nullptr);
+
+  // 对照组：先物化连续副本，再走原来的连续广播反向。
+  auto a_ref = a_base->Slice(2, 0, 8, 2)->Contiguous()->RequiresGrad();
+  auto b_ref = b_base->Slice(2, 0, 1, 1)->Contiguous()->RequiresGrad();
+  auto output_ref = a_ref->Mul(b_ref);
+  output_ref->Backward(grad->Contiguous());
+  ASSERT_NE(a_ref->grad(), nullptr);
+  ASSERT_NE(b_ref->grad(), nullptr);
+
+  const auto grad_a = Flatten(a->grad());
+  const auto grad_a_ref = Flatten(a_ref->grad());
+  ASSERT_EQ(grad_a.size(), grad_a_ref.size());
+  for (size_t i = 0; i < grad_a.size(); ++i) {
+    EXPECT_NEAR(grad_a[i], grad_a_ref[i], 1e-4f) << "grad_a i=" << i;
+  }
+  const auto grad_b = Flatten(b->grad());
+  const auto grad_b_ref = Flatten(b_ref->grad());
+  ASSERT_EQ(grad_b.size(), grad_b_ref.size());
+  for (size_t i = 0; i < grad_b.size(); ++i) {
+    EXPECT_NEAR(grad_b[i], grad_b_ref[i], 1e-4f) << "grad_b i=" << i;
+  }
+}
+
+TEST_P(StrideCoreOpTest, ElementwiseBroadcastStridedBackwardUsesNativePath) {
+  SKIP_CPU();
+  auto device = GetDevice();
+  auto &feedback = feedback::StrideFeedback::Instance();
+  const bool old_enabled = feedback.enabled();
+  feedback.SetEnabled(true);
+  feedback.Reset();
+
+  auto a_base = MakeArange({2, 3, 8}, device);
+  auto a = a_base->Slice(2, 0, 8, 2)->RequiresGrad();  // [2, 3, 4]
+  auto b_base = MakeArange({1, 3, 2}, device);
+  auto b = b_base->Slice(2, 0, 1, 1)->RequiresGrad();  // [1, 3, 1]
+  auto output = a->Mul(b);
+  auto grad = MakeArange({2, 3, 4}, device)->Add(1.0f);
+  output->Backward(grad);
+
+  bool found = false;
+  for (const auto &record : feedback.Snapshot()) {
+    if (record.op == "ElementwiseBinaryBackward") {
+      found = true;
+      EXPECT_GT(record.native, 0u) << feedback.Report();
+      EXPECT_EQ(record.fallback, 0u) << feedback.Report();
+      EXPECT_EQ(record.violation, 0u) << feedback.Report();
+    }
+  }
+  EXPECT_TRUE(found) << feedback.Report();
+
+  feedback.Reset();
+  feedback.SetEnabled(old_enabled);
+}
+
 INFINI_TRAIN_REGISTER_TEST(StrideCoreOpTest);
 
 }  // namespace
