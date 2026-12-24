@@ -98,6 +98,31 @@ std::optional<int64_t> PlanGemmBatchSplit(const Tensor &a, const Tensor &b) {
   return std::nullopt;
 }
 
+std::optional<int64_t> PlanGemmBatchSplit(const Tensor &tensor) {
+  const auto &dims = tensor.Dims();
+  if (dims.size() < 2) {
+    return std::nullopt;
+  }
+  const int64_t last_batch = static_cast<int64_t>(dims.size()) - 3;
+  if (last_batch < 0) {
+    return 0;
+  }
+  // 为单个操作数选择最小的 batch 切分点：外层 [0, k-1] 由调用方循环，
+  // 内层 [k, last_batch] 交给 cuBLAS strided-batched。
+  for (int64_t k = 0; k <= last_batch; ++k) {
+    int64_t unused = 0;
+    const bool outer_ok =
+        (k == 0) || FlatBatchStride(dims, tensor.Strides(), 0, k - 1, &unused);
+    if (!outer_ok) {
+      continue;
+    }
+    if (FlatBatchStride(dims, tensor.Strides(), k, last_batch, &unused)) {
+      return k;
+    }
+  }
+  return std::nullopt;
+}
+
 std::optional<GemmMatrixView> TryGetGemmMatrixView(const Tensor &tensor,
                                                    bool want_transpose,
                                                    int64_t batch_split) {

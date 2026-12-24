@@ -33,6 +33,7 @@ struct GemmMatrixView {
  * 返回 std::nullopt 表示无法切成至多两段（需要物化连续副本）。
  */
 std::optional<int64_t> PlanGemmBatchSplit(const Tensor &a, const Tensor &b);
+std::optional<int64_t> PlanGemmBatchSplit(const Tensor &tensor);
 
 /**
  * 尝试把 tensor 的最后两维零拷贝映射为 cuBLAS 矩阵，失败返回 std::nullopt。

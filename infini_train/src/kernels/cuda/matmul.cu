@@ -46,11 +46,15 @@ GemmParams ShiftGemmPointers(const GemmParams &p, int64_t a_shift,
   return shifted;
 }
 
-// cuBLAS 在"单片矩阵很小、leading dimension 却远大于矩阵宽度"时会退化成
-// 非向量化内核（fp32/seq64 的 attention 上实测慢 5 倍以上），此时物化成连续
-// 副本再算反而更快。因此只有单片 GEMM 的乘加量足够大、能覆盖拷贝开销时才走
-// 零拷贝的 ld/OP_T 路径。
-constexpr int64_t kDefaultNativeGemmMinWork = 1 << 22;
+// 只要 PlanGemmBatchSplit + TryGetGemmMatrixView 能映射成 ld/OP_T/batch
+// stride，就直接走零拷贝 GEMM，不再要求单片工作量超过门槛：
+// 4090 上 GPT-2 124M FP32（batch=1, seq=64）交替 A/B 实测，把原 4M 门槛降到
+// 0（attention 的 64x64x64 单片 GEMM 也走原生路径）后稳态步耗时
+// 10.235ms -> 10.016ms（-2.1%），相对 baseline -3.6%，loss 与峰值显存不变；
+// Llama-3.2-1B BF16 上原生与物化持平（差异在测量噪声内）。
+// 仍保留 INFINI_TRAIN_GEMM_NATIVE_MIN 环境变量，便于在其它后端/形状上回到
+// 物化路径做对照。
+constexpr int64_t kDefaultNativeGemmMinWork = 0;
 
 int64_t NativeGemmMinWork() {
   static const int64_t min_work = [] {

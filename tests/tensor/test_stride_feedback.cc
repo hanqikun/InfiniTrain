@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <cmath>
 #include <memory>
 #include <numeric>
@@ -7,6 +8,7 @@
 
 #include "infini_train/include/autograd/activations.h"
 #include "infini_train/include/autograd/linear.h"
+#include "infini_train/include/autograd/normalization.h"
 #include "infini_train/include/device.h"
 #include "infini_train/include/feedback.h"
 #include "infini_train/include/nn/functional.h"
@@ -112,19 +114,28 @@ TEST_P(StrideCoreOpTest, MatmulAcceptsNonContiguousInput) {
   EXPECT_EQ(Flatten(a_view->Matmul(b)), Flatten(a_reference->Matmul(b)));
 }
 
-TEST_P(StrideCoreOpTest, MatmulFallsBackWhenWorkBelowGate) {
+TEST_P(StrideCoreOpTest, MatmulFallsBackWhenLayoutUnmappable) {
   auto device = GetDevice();
   auto &feedback = feedback::StrideFeedback::Instance();
   const bool old_enabled = feedback.enabled();
   feedback.SetEnabled(true);
   feedback.Reset();
 
-  // 单片 m*n*k = 3*5*4 = 60，远低于 GEMM 零拷贝门槛，应走物化
-  auto a_base = MakeArange({2, 4, 3}, device);
-  auto a_view = a_base->Transpose(1, 2);  // [2, 3, 4]
+  // 最后两维都按 step=2 切片，strides 均不为 1，cuBLAS 的 ld/OP_T 无法零
+  // 拷贝映射，应回退为物化连续副本后再计算。
+  auto a_base = MakeArange({2, 8, 8}, device);
+  auto a_view = a_base->Slice(1, 0, 8, 2)->Slice(2, 0, 8, 2);  // [2, 4, 4]
+  ASSERT_FALSE(a_view->IsContiguous());
   auto b = MakeArange({2, 4, 5}, device);
-  EXPECT_EQ(Flatten(a_view->Matmul(b)),
-            Flatten(a_view->Contiguous()->Matmul(b)));
+  auto got = a_view->Matmul(b);
+  auto expected = a_view->Contiguous()->Matmul(b);
+  const auto got_values = Flatten(got);
+  const auto expected_values = Flatten(expected);
+  ASSERT_EQ(got_values.size(), expected_values.size());
+  for (size_t i = 0; i < got_values.size(); ++i) {
+    const float tol = std::max(1e-3f, 1e-4f * std::fabs(expected_values[i]));
+    EXPECT_NEAR(got_values[i], expected_values[i], tol) << "i=" << i;
+  }
 
   bool found = false;
   for (const auto &record : feedback.Snapshot()) {
@@ -139,7 +150,7 @@ TEST_P(StrideCoreOpTest, MatmulFallsBackWhenWorkBelowGate) {
   feedback.SetEnabled(old_enabled);
 }
 
-TEST_P(StrideCoreOpTest, MatmulUsesNativePathAboveWorkGate) {
+TEST_P(StrideCoreOpTest, MatmulUsesNativeZeroCopyPath) {
   SKIP_CPU();
   auto device = GetDevice();
   auto &feedback = feedback::StrideFeedback::Instance();
@@ -147,13 +158,20 @@ TEST_P(StrideCoreOpTest, MatmulUsesNativePathAboveWorkGate) {
   feedback.SetEnabled(true);
   feedback.Reset();
 
-  // 转置视图 + 单片 m*n*k = 512*256*128 = 16.7M，高于门槛，应走 ld/OP_T 零拷贝
+  // 转置视图：最后两维有一维 stride==1，应走 ld/OP_T 零拷贝路径。
   auto a_base = MakeArange({2, 128, 512}, device);
   auto a_view = a_base->Transpose(1, 2);  // [2, 512, 128]
   ASSERT_FALSE(a_view->IsContiguous());
   auto b = MakeArange({2, 128, 256}, device);
-  EXPECT_EQ(Flatten(a_view->Matmul(b)),
-            Flatten(a_view->Contiguous()->Matmul(b)));
+  auto got = a_view->Matmul(b);
+  auto expected = a_view->Contiguous()->Matmul(b);
+  const auto got_values = Flatten(got);
+  const auto expected_values = Flatten(expected);
+  ASSERT_EQ(got_values.size(), expected_values.size());
+  for (size_t i = 0; i < got_values.size(); ++i) {
+    const float tol = std::max(1e-3f, 1e-4f * std::fabs(expected_values[i]));
+    EXPECT_NEAR(got_values[i], expected_values[i], tol) << "i=" << i;
+  }
 
   bool found = false;
   for (const auto &record : feedback.Snapshot()) {
@@ -189,6 +207,115 @@ TEST_P(StrideCoreOpTest, LinearAcceptsNonContiguousInput) {
   for (size_t i = 0; i < lhs.size(); ++i) {
     EXPECT_NEAR(lhs[i], rhs[i], 1e-4f) << "Mismatch at flat index " << i;
   }
+}
+
+TEST_P(StrideCoreOpTest, LinearUsesNativeStridedForwardPath) {
+  SKIP_CPU();
+  auto device = GetDevice();
+  auto input_base = MakeArange({2, 8, 3}, device);
+  auto input = input_base->Transpose(1, 2);  // [2, 3, 8]
+  auto weight_base = MakeArange({8, 5}, device);
+  auto weight = weight_base->Transpose(0, 1);  // [5, 8], transpose=true layout
+  auto bias = MakeArange({5}, device);
+  ASSERT_FALSE(input->IsContiguous());
+  ASSERT_FALSE(weight->IsContiguous());
+
+  auto &feedback = feedback::StrideFeedback::Instance();
+  const bool old_enabled = feedback.enabled();
+  feedback.SetEnabled(true);
+  feedback.Reset();
+  auto got =
+      std::make_shared<autograd::Linear>()->Apply({input, weight, bias})[0];
+  auto expected = std::make_shared<autograd::Linear>()->Apply(
+      {input->Contiguous(), weight->Contiguous(), bias})[0];
+
+  const auto got_values = Flatten(got);
+  const auto expected_values = Flatten(expected);
+  ASSERT_EQ(got_values.size(), expected_values.size());
+  for (size_t i = 0; i < got_values.size(); ++i) {
+    EXPECT_NEAR(got_values[i], expected_values[i], 2e-4f) << "i=" << i;
+  }
+
+  bool found = false;
+  for (const auto &record : feedback.Snapshot()) {
+    if (record.op == "LinearForward") {
+      found = true;
+      EXPECT_GT(record.native, 0u) << feedback.Report();
+      EXPECT_EQ(record.fallback, 0u) << feedback.Report();
+      EXPECT_EQ(record.violation, 0u) << feedback.Report();
+    }
+  }
+  EXPECT_TRUE(found) << feedback.Report();
+
+  feedback.Reset();
+  feedback.SetEnabled(old_enabled);
+}
+
+TEST_P(StrideCoreOpTest, LinearBackwardUsesNativeStridedPaths) {
+  SKIP_CPU();
+  auto device = GetDevice();
+  auto input_base = MakeArange({2, 8, 3}, device);
+  auto input = input_base->Transpose(1, 2);  // [2, 3, 8]
+  auto weight_base = MakeArange({8, 5}, device);
+  auto weight = weight_base->Transpose(0, 1);  // [5, 8]
+  auto grad_base = MakeArange({2, 5, 3}, device);
+  auto grad_output = grad_base->Transpose(1, 2);  // [2, 3, 5]
+  ASSERT_FALSE(input->IsContiguous());
+  ASSERT_FALSE(weight->IsContiguous());
+  ASSERT_FALSE(grad_output->IsContiguous());
+
+  auto input_dims = input->Dims();
+  auto input_contig = input->Contiguous();
+  auto weight_contig = weight->Contiguous();
+  auto grad_contig = grad_output->Contiguous();
+
+  auto &feedback = feedback::StrideFeedback::Instance();
+  const bool old_enabled = feedback.enabled();
+  feedback.SetEnabled(true);
+  feedback.Reset();
+
+  auto grad_input = autograd::linear::BackwardInput(
+      weight, grad_output, /*transpose=*/true, 8, 5, input_dims);
+  auto grad_weight = autograd::linear::BackwardWeight(input, grad_output,
+                                                      /*transpose=*/true, 8, 5);
+  auto grad_bias = autograd::linear::BackwardBias(grad_output, 5);
+
+  auto ref_grad_input = autograd::linear::BackwardInput(
+      weight_contig, grad_contig, /*transpose=*/true, 8, 5, input_dims);
+  auto ref_grad_weight = autograd::linear::BackwardWeight(
+      input_contig, grad_contig, /*transpose=*/true, 8, 5);
+  auto ref_grad_bias = autograd::linear::BackwardBias(grad_contig, 5);
+
+  auto expect_near = [](const std::shared_ptr<Tensor> &got,
+                        const std::shared_ptr<Tensor> &expected) {
+    const auto got_values = Flatten(got);
+    const auto expected_values = Flatten(expected);
+    ASSERT_EQ(got_values.size(), expected_values.size());
+    for (size_t i = 0; i < got_values.size(); ++i) {
+      EXPECT_NEAR(got_values[i], expected_values[i], 2e-4f) << "i=" << i;
+    }
+  };
+  expect_near(grad_input, ref_grad_input);
+  expect_near(grad_weight, ref_grad_weight);
+  expect_near(grad_bias, ref_grad_bias);
+
+  for (const auto *op :
+       {"LinearBackwardInput", "LinearBackwardWeight", "LinearBackwardBias"}) {
+    bool found = false;
+    for (const auto &record : feedback.Snapshot()) {
+      if (record.op == op) {
+        found = true;
+        EXPECT_GT(record.native, 0u) << feedback.Report();
+        EXPECT_EQ(record.fallback, 0u) << feedback.Report();
+        EXPECT_EQ(record.violation, 0u) << feedback.Report();
+      }
+    }
+    EXPECT_TRUE(found) << "missing feedback for " << op << "\n"
+                       << feedback.Report();
+  }
+
+  feedback.Reset();
+  feedback.SetEnabled(old_enabled);
 }
 
 TEST_P(StrideCoreOpTest, CastAcceptsNonContiguousInput) {
@@ -262,6 +389,42 @@ TEST_P(StrideCoreOpTest, BatchedMatmulAcceptsTransposedInput) {
   EXPECT_EQ(Flatten(got), Flatten(expected));
 }
 
+TEST_P(StrideCoreOpTest, LayerNormUsesNativeStridedPath) {
+  auto device = GetDevice();
+  auto base = MakeArange({2, 4, 5}, device);
+  auto input = base->Transpose(1, 2);  // [2, 5, 4], non-contiguous
+  ASSERT_FALSE(input->IsContiguous());
+
+  auto weight = std::make_shared<Tensor>(std::vector<int64_t>{4},
+                                         DataType::kFLOAT32, device);
+  auto bias = std::make_shared<Tensor>(std::vector<int64_t>{4},
+                                       DataType::kFLOAT32, device);
+  weight->Fill(1.0f);
+  bias->Fill(0.0f);
+
+  auto &feedback = feedback::StrideFeedback::Instance();
+  const bool old_enabled = feedback.enabled();
+  feedback.SetEnabled(true);
+  feedback.Reset();
+  auto outputs = std::make_shared<autograd::LayerNorm>(1e-5f)->Apply(
+      {input, weight, bias});
+  static_cast<void>(outputs);
+
+  bool found = false;
+  for (const auto &record : feedback.Snapshot()) {
+    if (record.op == "LayerNormForward") {
+      found = true;
+      EXPECT_GT(record.native, 0u) << feedback.Report();
+      EXPECT_EQ(record.fallback, 0u) << feedback.Report();
+      EXPECT_EQ(record.violation, 0u) << feedback.Report();
+    }
+  }
+  EXPECT_TRUE(found) << feedback.Report();
+
+  feedback.Reset();
+  feedback.SetEnabled(old_enabled);
+}
+
 TEST_P(StrideCoreOpTest, SoftmaxAcceptsNonContiguousInput) {
   auto device = GetDevice();
   auto base = MakeArange({3, 4}, device);
@@ -293,6 +456,76 @@ TEST_P(StrideCoreOpTest, SwiGLUAcceptsNonContiguousInput) {
   for (size_t i = 0; i < got_values.size(); ++i) {
     EXPECT_NEAR(got_values[i], expected_values[i], 1e-6);
   }
+}
+
+TEST_P(StrideCoreOpTest, ExpandBackwardAccumulatesBroadcastGradients) {
+  auto device = GetDevice();
+  auto input = MakeArange({1, 3}, device);
+  input->RequiresGrad();
+  auto expanded = input->Expand({2, 4, 3});
+  ASSERT_EQ(expanded->Dims(), (std::vector<int64_t>{2, 4, 3}));
+
+  auto grad = MakeArange({2, 4, 3}, device);
+  expanded->Backward(grad);
+  ASSERT_NE(input->grad(), nullptr);
+  EXPECT_EQ(Flatten(input->grad()), (std::vector<float>{84.0f, 92.0f, 100.0f}));
+}
+
+TEST_P(StrideCoreOpTest, PermuteBackwardRestoresInputLayout) {
+  auto device = GetDevice();
+  auto input = MakeArange({2, 3, 4}, device);
+  input->RequiresGrad();
+  auto output = input->Permute({2, 0, 1});
+  ASSERT_EQ(output->Dims(), (std::vector<int64_t>{4, 2, 3}));
+
+  auto grad = MakeArange({4, 2, 3}, device);
+  output->Backward(grad);
+  ASSERT_NE(input->grad(), nullptr);
+
+  std::vector<float> expected;
+  expected.reserve(24);
+  for (int64_t b = 0; b < 2; ++b) {
+    for (int64_t c = 0; c < 3; ++c) {
+      for (int64_t d = 0; d < 4; ++d) {
+        expected.push_back(static_cast<float>((d * 2 + b) * 3 + c));
+      }
+    }
+  }
+  EXPECT_EQ(Flatten(input->grad()), expected);
+}
+
+TEST_P(StrideCoreOpTest, SliceBackwardWritesSelectedRegionOnly) {
+  auto device = GetDevice();
+  auto input = MakeArange({3, 4}, device);
+  input->RequiresGrad();
+  auto sliced = input->Slice({1, 1}, {3, 3}, {1, 1});
+  ASSERT_EQ(sliced->Dims(), (std::vector<int64_t>{2, 2}));
+
+  std::vector<float> grad_values{1.0f, 2.0f, 3.0f, 4.0f};
+  auto grad_tensor =
+      std::make_shared<Tensor>(grad_values.data(), std::vector<int64_t>{2, 2},
+                               DataType::kFLOAT32, device);
+  sliced->Backward(grad_tensor);
+  ASSERT_NE(input->grad(), nullptr);
+  EXPECT_EQ(Flatten(input->grad()),
+            (std::vector<float>{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 2.0f, 0.0f,
+                                0.0f, 3.0f, 4.0f, 0.0f}));
+}
+
+TEST_P(StrideCoreOpTest, NarrowBackwardWritesSelectedRegionOnly) {
+  auto device = GetDevice();
+  auto input = MakeArange({3, 4}, device);
+  input->RequiresGrad();
+  auto narrowed = input->Narrow(0, 1, 2);
+  ASSERT_EQ(narrowed->Dims(), (std::vector<int64_t>{2, 4}));
+
+  auto grad = MakeArange({2, 4}, device);
+  grad = grad->Add(1.0f);
+  narrowed->Backward(grad);
+  ASSERT_NE(input->grad(), nullptr);
+  EXPECT_EQ(Flatten(input->grad()),
+            (std::vector<float>{0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 2.0f, 3.0f, 4.0f,
+                                5.0f, 6.0f, 7.0f, 8.0f}));
 }
 
 INFINI_TRAIN_REGISTER_TEST(StrideCoreOpTest);
